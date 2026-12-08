@@ -182,6 +182,8 @@ Zigbee2MQTT gives a remote an **Action** event entity (`event.<name>_action`), a
 - **The event entity** (listed under **Buttons and remotes**): in a **Home Assistant device changes** trigger, choose the remote, then **Which press**, such as **4 hold**. Every press counts, the same one twice included.
 - **The action sensor** (listed under **Sensors**): choose **When: State** and type the action in **To**, such as `4_hold`. From 0.7.1 the value and the clearing that follows are both sent, in order, so a press is never merged away.
 
+From 0.9.0 a shared device offers every action its **Action** entity names (the event entity's event types, or the action sensor's options) at once, not only the ones it has already done: CLM listens to that entity for an action until Home Assistant lists it as a device trigger, under the same name, so nothing needs **Look for new triggers**. Every firing carries what the device reports beside it, by each entity's own name: the side a cube shows (`side`), the angle it was turned (`action_angle`), the sides it was flipped from and to, its battery. In CLM these are fields of the device in conditions ("Side equals 3") and, in a trigger that keeps what started the run, `advancedProperties.attributes` (`{{cube.advancedProperties.attributes.action_angle}}`). A reading changing on its own (the cube put down on another side) changes the device as CLM reads it too.
+
 ## What is sent to CLM, and how often
 
 Entities shared with CLM change CLM workflows the moment they change, without polling:

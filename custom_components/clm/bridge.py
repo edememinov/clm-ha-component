@@ -95,8 +95,8 @@ async def forward_states(hass, entry):
             runtime.wake.set()
         if state is None:
             return
-        # The main entity of a shared device: the device changed too (a light that is shared as its device).
-        if runtime.devices is not None and (reference := runtime.devices.mains.get(state.entity_id)):
+        # The main entity or a reading of a shared device: the device changed too (a light shared as its device, a cube's side).
+        if runtime.devices is not None and (reference := runtime.devices.members.get(state.entity_id)):
             snap = devices.snapshot(hass, reference, runtime.devices.last.get(devices.device_id(reference)))
             for actor in list(runtime.grants):
                 if entities.watched(runtime, actor, reference) and len(waiting.setdefault(actor, {})) < 500:

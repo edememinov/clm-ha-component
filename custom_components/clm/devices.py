@@ -7,6 +7,11 @@ through the same grants as an entity, as `device.<device id>`. CLM is told when 
 `trigger` and `triggered` attributes. A device that is a light, a switch, a cover… stays one: its main entity's kind,
 abilities and state travel with it, and CLM's commands for the device go to that entity.
 
+A remote that names its actions on an action entity (Zigbee2MQTT's event entity or action sensor) has each of them
+offered at once, as the device trigger Home Assistant will list once it has happened; until then CLM listens to that
+entity for it. Every firing carries what the device reports beside it, by each entity's own name: the side a cube
+shows and the angle it was turned, a remote's battery.
+
 Only the triggers of devices CLM's workflows use are attached, and only while they do.
 """
 
@@ -22,6 +27,7 @@ from homeassistant.components.device_automation import DeviceAutomationType, asy
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.trigger import async_initialize_triggers, async_validate_trigger_config
 
@@ -32,6 +38,9 @@ PREFIX = "device."
 # Fired on the bus when a shared device's trigger fires; the bridge sends it to CLM.
 EVENT_FIRED = "clm_device_trigger"
 MAX_TRIGGERS = 32
+# Entities whose values a device reports beside its triggers, sent with it.
+READINGS = ("sensor", "binary_sensor")
+MAX_READINGS = 24
 _ID = re.compile(r"^[0-9a-f]{20,64}$")
 
 
@@ -72,6 +81,89 @@ def main_entity(hass, reference_id: str) -> str | None:
             if entry.domain == domain:
                 return entry.entity_id
     return None
+
+
+def _slug(text) -> str:
+    return re.sub(r"[^a-z0-9_]+", "_", str(text or "").lower()).strip("_")
+
+
+def _entries(hass, reference_id: str) -> list:
+    return [entry for entry in er.async_entries_for_device(er.async_get(hass), device_id(reference_id)) if entry.disabled_by is None]
+
+
+def _own_name(hass, entry) -> str:
+    """An entity's name without its device's, as the integration gives it: "Action angle" is `action_angle`."""
+    if name := _slug(entry.original_name):
+        return name
+    object_id = entry.entity_id.split(".", 1)[-1]
+    device = dr.async_get(hass).async_get(entry.device_id) if entry.device_id else None
+    prefix = _slug((device.name_by_user or device.name) if device else "")
+    return object_id[len(prefix) + 1:] if prefix and object_id.startswith(prefix + "_") else object_id
+
+
+def _is_action(hass, entry) -> bool:
+    return entry.domain in ("event", "sensor") and _own_name(hass, entry) == "action"
+
+
+def action_entity(hass, reference_id: str) -> tuple[str, list[str]] | None:
+    """The device's action entity and every action it names: an event entity's event types, or an action sensor's
+    options. An event entity is preferred: every press changes it, the same action twice included."""
+    found = None
+    for entry in _entries(hass, reference_id):
+        if not _is_action(hass, entry):
+            continue
+        state = hass.states.get(entry.entity_id)
+        values = state.attributes.get("event_types" if entry.domain == "event" else "options") if state else None
+        names = [value for value in values if isinstance(value, str) and value.strip() and len(value) <= 64][:MAX_TRIGGERS] \
+            if isinstance(values, (list, tuple)) else []
+        if names and (found is None or entry.domain == "event"):
+            found = (entry.entity_id, names)
+    return found
+
+
+def action_of(entity_id: str, new, old) -> str | None:
+    """The action an action entity's change reports, or None: an event entity's new press (its state is the time of
+    the press; coming back from unavailable shows the last one again), or an action sensor's new value."""
+    if new is None or new.state in ("unknown", "unavailable", ""):
+        return None
+    if entity_id.startswith("event."):
+        if old is not None and (old.state == new.state or old.state == "unavailable"):
+            return None
+        value = new.attributes.get("event_type")
+        return value if isinstance(value, str) else None
+    return new.state if old is None or old.state != new.state else None
+
+
+def _reading(value):
+    if value in (None, "", "unknown", "unavailable"):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)[:255]
+    if number != number or abs(number) == float("inf"):
+        return None
+    return int(number) if number.is_integer() and re.fullmatch(r"-?\d+", str(value).strip()) else number
+
+
+def readings(hass, reference_id: str) -> dict:
+    """What the device reports beside its triggers, by each entity's own name (`side`, `action_angle`, `battery`):
+    numbers as numbers, an unknown or unavailable value as None. Its main entity and action entities are not readings."""
+    main = main_entity(hass, reference_id)
+    values: dict = {}
+    for entry in _entries(hass, reference_id):
+        if entry.domain not in READINGS or entry.entity_id == main or _is_action(hass, entry) or len(values) >= MAX_READINGS:
+            continue
+        if (state := hass.states.get(entry.entity_id)) is not None and (name := _own_name(hass, entry)) and name not in values:
+            values[name] = _reading(state.state)
+    return values
+
+
+def members(hass, reference_id: str) -> list[str]:
+    """The entities whose change changes the device as CLM reads it: its main entity and its readings."""
+    main = main_entity(hass, reference_id)
+    return [entry.entity_id for entry in _entries(hass, reference_id)
+            if entry.entity_id == main or entry.domain in READINGS and not _is_action(hass, entry)]
 
 
 def label(hass, reference_id: str, fallback: str | None = None) -> str:
@@ -121,8 +213,8 @@ class DeviceTriggers:
         self._attached: dict[str, object] = {}
         # Per device: the trigger that fired last since starting, and when, as CLM is sent it.
         self.last: dict[str, dict] = {}
-        # Main entity → device reference, for the devices attached.
-        self.mains: dict[str, str] = {}
+        # Main entity or reading → device reference, for the devices attached.
+        self.members: dict[str, str] = {}
 
     def forget(self, device: str | None = None) -> None:
         """Read the triggers again next time, for one device or all: a trigger Home Assistant learnt since (Zigbee2MQTT
@@ -151,6 +243,17 @@ class DeviceTriggers:
                     if key not in keys:
                         keys.add(key)
                         rows.append({"key": key, "label": await _label(self.hass, config, translations), "config": dict(config)})
+                # Actions the device has not done yet: Home Assistant lists their device triggers only once they have.
+                # Keyed as those will be, so a workflow saved now keeps working when Home Assistant lists them.
+                if named := action_entity(self.hass, PREFIX + device):
+                    entity, values = named
+                    for value in values:
+                        key = trigger_key({"type": "action", "subtype": value})
+                        if key not in keys:
+                            keys.add(key)
+                            rows.append({"key": key, "label": f'"{value}" action', "entity": entity, "value": value})
+                # Actions first: a device with many sensors lists a trigger per reading, which give way to the cap first.
+                rows.sort(key=lambda row: not row["key"].startswith("action_"))
                 self._found[device] = rows[:MAX_TRIGGERS]
         return {device: self._found.get(device, []) for device in device_ids}
 
@@ -181,15 +284,19 @@ class DeviceTriggers:
     async def attach(self, references: set[str]) -> None:
         """Listens to the triggers of exactly these devices; a device no longer named is let go."""
         wanted = {device_id(ref) for ref in references if is_device(ref)}
-        # A device's main entity changing (a light switched) changes the device as CLM reads it.
-        self.mains = {entity: PREFIX + device for device in wanted if (entity := main_entity(self.hass, PREFIX + device))}
+        # A device's main entity changing (a light switched) or a reading (a cube's side) changes the device as CLM reads it.
+        self.members = {entity: PREFIX + device for device in wanted for entity in members(self.hass, PREFIX + device)}
         for device in list(self._attached):
             if device not in wanted:
                 self._attached.pop(device)()
         found = await self.triggers(sorted(wanted - set(self._attached)))
         for device, triggers in found.items():
-            configs = []
+            configs, listened, entity = [], {}, None
             for trigger in triggers:
+                if "config" not in trigger:
+                    # Not a Home Assistant device trigger yet: heard on the device's action entity.
+                    listened[trigger["value"]], entity = trigger["key"], trigger["entity"]
+                    continue
                 try:
                     configs.extend(await async_validate_trigger_config(self.hass, [{**trigger["config"], "id": trigger["key"]}]))
                 except (vol.Invalid, HomeAssistantError) as error:
@@ -200,12 +307,33 @@ class DeviceTriggers:
             def fired(variables, context=None, device=device, labels=labels):
                 key = (variables.get("trigger") or {}).get("id")
                 if key in labels:
-                    self.last[device] = {"at": datetime.now(UTC).isoformat(), "key": key, "label": labels[key]}
-                    self.hass.bus.async_fire(EVENT_FIRED, {"device_id": device})
+                    self._fire(device, key, labels[key])
 
-            remove = await async_initialize_triggers(self.hass, configs, fired, DOMAIN, f"CLM device {device}", self._log) if configs else None
-            if remove:
-                self._attached[device] = remove
+            @callback
+            def acted(event, device=device, listened=listened, labels=labels):
+                value = action_of(event.data.get("entity_id", ""), event.data.get("new_state"), event.data.get("old_state"))
+                if value in listened:
+                    self._fire(device, listened[value], labels[listened[value]])
+
+            removers = []
+            if configs and (remove := await async_initialize_triggers(self.hass, configs, fired, DOMAIN, f"CLM device {device}", self._log)):
+                removers.append(remove)
+            if listened and entity:
+                removers.append(async_track_state_change_event(self.hass, [entity], acted))
+            if removers:
+                self._attached[device] = lambda removers=removers: [remove() for remove in removers]
+
+    def _fire(self, device: str, key: str, text: str) -> None:
+        """Records a firing and tells the bridge once the message that carried it has reached every entity of the
+        device: a cube's side and angle, sent with the action, are then its readings, and a reading changed before
+        does not already say it fired."""
+        record = {"at": datetime.now(UTC).isoformat(), "key": key, "label": text}
+
+        def deliver():
+            self.last[device] = record
+            self.hass.bus.async_fire(EVENT_FIRED, {"device_id": device})
+
+        self.hass.loop.call_soon(deliver)
 
     def detach(self) -> None:
         for remove in self._attached.values():
@@ -224,10 +352,13 @@ def snapshot(hass, reference_id: str, fired: dict | None) -> dict:
     entity = main_entity(hass, reference_id)
     state = hass.states.get(entity) if entity else None
     main = entity_snapshot(state) if state else None
-    attributes = {**(main["attributes"] if main else {}), **({"trigger": fired["key"], "label": fired["label"], "triggered": fired["at"]} if fired else {})}
-    while len(json.dumps(attributes, default=str)) > 4000 and main and main["attributes"]:
-        main["attributes"].popitem()
-        attributes = {**main["attributes"], **({"trigger": fired["key"], "label": fired["label"], "triggered": fired["at"]} if fired else {})}
+    own, reported = (main["attributes"] if main else {}), readings(hass, reference_id)
+    last = {"trigger": fired["key"], "label": fired["label"], "triggered": fired["at"]} if fired else {}
+    attributes = {**reported, **own, **last}
+    # CLM keeps at most 4 KB: the readings give way first, then the main entity's attributes.
+    while len(json.dumps(attributes, default=str)) > 4000 and (reported or own):
+        (reported or own).popitem()
+        attributes = {**reported, **own, **last}
     value = main["state"] if main else fired["at"] if fired else "unknown"
     changed = max(filter(None, [main["changed"] if main else None, fired["at"] if fired else None]), default=datetime.now(UTC).isoformat())
     return {"id": reference_id, "state": value, "attributes": attributes, "changed": changed}

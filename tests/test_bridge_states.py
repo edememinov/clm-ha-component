@@ -38,7 +38,7 @@ class ForwardStatesTests(unittest.IsolatedAsyncioTestCase):
         listeners = {}
         hass = SimpleNamespace(bus=SimpleNamespace(async_listen=lambda event, handler: listeners.setdefault(event, handler) and (lambda: listeners.pop(event))))
         self.runtime = SimpleNamespace(closed=False, links={"actor": "token"}, grants={"actor": {"light.desk", "sensor.power", "event.remote", "sensor.desk_action", "device.d1"}},
-                                       wake=asyncio.Event(), client=SimpleNamespace(request=AsyncMock(return_value={"ok": True})), devices=SimpleNamespace(last=self.fired, mains={}))
+                                       wake=asyncio.Event(), client=SimpleNamespace(request=AsyncMock(return_value={"ok": True})), devices=SimpleNamespace(last=self.fired, members={}))
         self.task = asyncio.create_task(scope["forward_states"](hass, SimpleNamespace(runtime_data=self.runtime)))
         await asyncio.sleep(0)
         self.listeners = listeners
