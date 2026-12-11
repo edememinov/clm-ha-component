@@ -334,8 +334,8 @@ async def sync(hass, entry, actor: str, credential: str) -> None:
             complete = full or previous is None
             current = [snapshot(state) for sub in mine.values() if domain_of(sub.data["entity"]) in DOMAINS
                        and (state := hass.states.get(sub.data["entity"])) is not None]
-            # A device has no state: what fired last since starting, or "unknown", so the next firing is a change.
-            current += [devices.snapshot(hass, sub.data["entity"], runtime.devices.last.get(devices.device_id(sub.data["entity"])) if runtime.devices else None)
+            # A device has no state: what fired last, or "unknown", so the next firing is a change.
+            current += [devices.snapshot(hass, sub.data["entity"], runtime.devices)
                         for sub in mine.values() if devices.is_device(sub.data["entity"])]
             states = current if complete else [snap for snap in current if previous.get(snap["id"]) != signature(snap)]
             payload = {"states": states, "statesComplete": complete, "grants": sorted(keep), "migrate": migrate, "hash": offer}
@@ -410,11 +410,26 @@ async def control(hass, entry, delivery: dict) -> None:
     entity_id = delivery.get("entity") or ""
     service = delivery.get("service") or ""
     # A shared device is told what to do through its main entity: the grant is the device's, the call its entity's.
+    if devices.is_device(entity_id) and service in devices.SERVICES:
+        return await _set_option(hass, runtime, delivery, actor, user, entity_id)
     if devices.is_device(entity_id):
         if not granted(runtime, actor, entity_id) or not (entity_id := devices.main_entity(hass, entity_id) or ""):
             raise ValueError("Control denied.")
         return await _call(hass, runtime, delivery, actor, user, entity_id, service, device_granted=True)
     return await _call(hass, runtime, delivery, actor, user, entity_id, service)
+
+
+async def _set_option(hass, runtime, delivery: dict, actor: str, user, reference: str) -> None:
+    """Chooses one of a shared device's own settings, on the select that holds it."""
+    data = delivery.get("data") or {}
+    setting = next((setting for setting in devices.settings(hass, reference) if setting.key == data.get("setting")), None) \
+        if granted(runtime, actor, reference) else None
+    if setting is None or data.get("option") not in setting.options or set(data) != {"setting", "option"}:
+        raise ValueError("Control denied.")
+    await _call(hass, runtime, {**delivery, "data": {"option": data["option"]}}, actor, user, setting.entity, "select_option", device_granted=True)
+    # Asked again for what the select already shows, its state does not change, yet the device is asked.
+    if setting.assumed and runtime.devices is not None:
+        runtime.devices.request(devices.device_id(reference), setting.key, data["option"])
 
 
 async def _call(hass, runtime, delivery: dict, actor: str, user, entity_id: str, service: str, device_granted: bool = False) -> None:

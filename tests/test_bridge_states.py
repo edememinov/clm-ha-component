@@ -26,7 +26,8 @@ class ForwardStatesTests(unittest.IsolatedAsyncioTestCase):
         self.sent_marks = []
         self.fired = {}
         devices = SimpleNamespace(PREFIX="device.", EVENT_FIRED="clm_device_trigger",
-                                  snapshot=lambda hass, reference, fired: {"id": reference, "state": fired["at"], "attributes": {"trigger": fired["key"]}})
+                                  device_id=lambda reference: reference[len("device."):],
+                                  snapshot=lambda hass, reference, triggers: {"id": reference, "state": triggers.last[reference[len("device."):]]["at"], "attributes": {"trigger": triggers.last[reference[len("device."):]]["key"]}})
         scope = {"asyncio": asyncio, "itertools": itertools, "CompanionError": CompanionError, "callback": lambda method: method, "devices": devices,
                  "EVENT_STATE_CHANGED": "state_changed", "SEND_GAP": 0.25,
                  "entities": SimpleNamespace(
@@ -101,6 +102,12 @@ class ForwardStatesTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.35)
         sent = [snap for call in self.runtime.client.request.await_args_list for snap in call.args[1]]
         self.assertEqual([("device.d1", "t1"), ("device.d1", "t2")], [(snap["id"], snap["state"]) for snap in sent])
+        # One of its settings changing twice is sent once, as it is now; it is not a firing.
+        self.runtime.client.request.reset_mock()
+        for _ in range(2):
+            fired(SimpleNamespace(data={"device_id": "d1", "fired": False}))
+        await asyncio.sleep(0.35)
+        self.assertEqual(1, sum(len(call.args[1]) for call in self.runtime.client.request.await_args_list))
 
 
 if __name__ == "__main__":

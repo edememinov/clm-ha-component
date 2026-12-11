@@ -12,6 +12,10 @@ offered at once, as the device trigger Home Assistant will list once it has happ
 entity for it. Every firing carries what the device reports beside it, by each entity's own name: the side a cube
 shows and the angle it was turned, a remote's battery.
 
+A device's settings are its selects (a cube's operation mode, a remote's press style). CLM can choose one with the
+`set_option` command. What a setting really is comes from the device where it says so: Home Assistant's select only
+shows what was asked for when the device reports nothing to it, and then `<setting>_requested` says what it waits for.
+
 Only the triggers of devices CLM's workflows use are attached, and only while they do.
 """
 
@@ -20,6 +24,7 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from typing import NamedTuple
 
 import probatio as vol
 from homeassistant.auth.permissions.const import POLICY_READ
@@ -28,10 +33,12 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.trigger import async_initialize_triggers, async_validate_trigger_config
 
 from .const import DOMAIN
+from .zigbee2mqtt import Zigbee2Mqtt
 
 _LOGGER = logging.getLogger(__name__)
 PREFIX = "device."
@@ -41,6 +48,13 @@ MAX_TRIGGERS = 32
 # Entities whose values a device reports beside its triggers, sent with it.
 READINGS = ("sensor", "binary_sensor")
 MAX_READINGS = 24
+# What CLM may tell a device itself, whatever its main entity is, and the options each takes; CLM holds the same list.
+SERVICES = {"set_option": ("setting", "option")}
+# The settings a device is offered with: they and its triggers share the 2 KB CLM keeps of what a device can do.
+MAX_SETTINGS = 4
+MAX_SETTING_OPTIONS = 12
+# What fired last is kept across a restart of Home Assistant.
+STORAGE_KEY = f"{DOMAIN}.device_triggers"
 _ID = re.compile(r"^[0-9a-f]{20,64}$")
 
 
@@ -166,6 +180,29 @@ def members(hass, reference_id: str) -> list[str]:
             if entry.entity_id == main or entry.domain in READINGS and not _is_action(hass, entry)]
 
 
+class Setting(NamedTuple):
+    """One select of a device: its own name, its entity, what can be chosen, and what Home Assistant shows as chosen.
+    `assumed`: Home Assistant shows what was asked for, because nothing tells it what the device did."""
+    key: str
+    entity: str
+    options: list[str]
+    chosen: str | None
+    assumed: bool
+
+
+def settings(hass, reference_id: str) -> list[Setting]:
+    """The device's selects that set it up, beside its main entity."""
+    main, found = main_entity(hass, reference_id), []
+    for entry in _entries(hass, reference_id):
+        if entry.domain != "select" or entry.entity_id == main or (state := hass.states.get(entry.entity_id)) is None:
+            continue
+        options = state.attributes.get("options")
+        options = [option for option in options if isinstance(option, str) and 0 < len(option) <= 64] if isinstance(options, (list, tuple)) else []
+        if options and (name := _own_name(hass, entry)):
+            found.append(Setting(name, entry.entity_id, options, state.state if state.state in options else None, state.attributes.get("assumed_state") is True))
+    return found
+
+
 def label(hass, reference_id: str, fallback: str | None = None) -> str:
     device = dr.async_get(hass).async_get(device_id(reference_id))
     name = (device.name_by_user or device.name) if device else None
@@ -207,14 +244,30 @@ async def _label(hass, config: dict, translations: dict[str, str]) -> str:
 class DeviceTriggers:
     """Each device's triggers, read once and again when the registries change, and the ones attached for CLM."""
 
-    def __init__(self, hass):
+    def __init__(self, hass, learnt=lambda: None):
         self.hass = hass
         self._found: dict[str, list[dict]] = {}
         self._attached: dict[str, object] = {}
-        # Per device: the trigger that fired last since starting, and when, as CLM is sent it.
+        # Per device: the trigger that fired last, and when, as CLM is sent it.
         self.last: dict[str, dict] = {}
+        self._store = Store(hass, 1, STORAGE_KEY, private=True)
+        # Per listened device: what its own messages report, and the settings asked for that it has not reported yet.
+        self.reported: dict[str, dict] = {}
+        self.requested: dict[str, dict[str, str]] = {}
+
+        def relearnt():
+            self.forget()
+            learnt()
+
+        self.zigbee = Zigbee2Mqtt(hass, relearnt)
         # Main entity or reading → device reference, for the devices attached.
         self.members: dict[str, str] = {}
+
+    async def load(self) -> None:
+        kept = await self._store.async_load()
+        if isinstance(kept, dict):
+            self.last = {device: record for device, record in kept.items()
+                         if isinstance(record, dict) and all(isinstance(record.get(key), str) for key in ("at", "key", "label"))} | self.last
 
     def forget(self, device: str | None = None) -> None:
         """Read the triggers again next time, for one device or all: a trigger Home Assistant learnt since (Zigbee2MQTT
@@ -245,13 +298,13 @@ class DeviceTriggers:
                         rows.append({"key": key, "label": await _label(self.hass, config, translations), "config": dict(config)})
                 # Actions the device has not done yet: Home Assistant lists their device triggers only once they have.
                 # Keyed as those will be, so a workflow saved now keeps working when Home Assistant lists them.
-                if named := action_entity(self.hass, PREFIX + device):
-                    entity, values = named
-                    for value in values:
-                        key = trigger_key({"type": "action", "subtype": value})
-                        if key not in keys:
-                            keys.add(key)
-                            rows.append({"key": key, "label": f'"{value}" action', "entity": entity, "value": value})
+                # Named by its action entity, or else by Zigbee2MQTT itself, and then heard in the device's messages.
+                entity, values = action_entity(self.hass, PREFIX + device) or (None, await self.zigbee.actions(device))
+                for value in values:
+                    key = trigger_key({"type": "action", "subtype": value})
+                    if key not in keys:
+                        keys.add(key)
+                        rows.append({"key": key, "label": f'"{value}" action', "entity": entity, "value": value})
                 # Actions first: a device with many sensors lists a trigger per reading, which give way to the cap first.
                 rows.sort(key=lambda row: not row["key"].startswith("action_"))
                 self._found[device] = rows[:MAX_TRIGGERS]
@@ -270,11 +323,17 @@ class DeviceTriggers:
         return rows
 
     def traits(self, ref: str, triggers: list[dict]) -> dict:
-        """Its triggers, and what its main entity is and can do (a light's colour modes, a cover's features)."""
+        """What its main entity is and can do (a light's colour modes, a cover's features), its model and settings, and its triggers."""
         from .entities import traits as entity_traits
         found: dict = {}
         if (entity := main_entity(self.hass, ref)) and (state := self.hass.states.get(entity)):
             found = {**entity_traits(state), "kind": state.domain}
+        if device := dr.async_get(self.hass).async_get(device_id(ref)):
+            # The maker's model number where the integration knows it ("CTP-R01"), else the model's name.
+            model = getattr(device, "model_id", None) or getattr(device, "model", None)
+            found.update({key: value[:64] for key, value in (("manufacturer", getattr(device, "manufacturer", None)), ("model", model)) if value})
+        if chosen := [{"key": setting.key, "options": setting.options[:MAX_SETTING_OPTIONS]} for setting in settings(self.hass, ref)[:MAX_SETTINGS]]:
+            found["settings"] = chosen
         listed = [{"key": trigger["key"], "label": trigger["label"]} for trigger in triggers]
         # CLM keeps at most 2 KB of what a device can do: the triggers give way first.
         while listed and len(json.dumps({**found, "triggers": listed})) > 1900:
@@ -289,6 +348,9 @@ class DeviceTriggers:
         for device in list(self._attached):
             if device not in wanted:
                 self._attached.pop(device)()
+        for known in (self.reported, self.requested):
+            for device in known.keys() - wanted:
+                del known[device]
         found = await self.triggers(sorted(wanted - set(self._attached)))
         for device, triggers in found.items():
             configs, listened, entity = [], {}, None
@@ -315,7 +377,24 @@ class DeviceTriggers:
                 if value in listened:
                     self._fire(device, listened[value], labels[listened[value]])
 
+            @callback
+            def reported(values, action, device=device, heard={} if entity else listened, labels=labels):
+                self._report(device, values)
+                if action in heard:
+                    self._fire(device, heard[action], labels[heard[action]])
+
+            @callback
+            def chosen(event, device=device):
+                self._chosen(device, event.data.get("new_state"), event.data.get("old_state"))
+
             removers = []
+            if own := [setting.entity for setting in settings(self.hass, PREFIX + device)]:
+                removers.append(async_track_state_change_event(self.hass, own, chosen))
+            if (following := await self.zigbee.listen(device, reported)) is not None:
+                removers.append(following[0])
+                # Its last message, from before CLM listened: told now, not with the next regular exchange.
+                if device not in self.reported:
+                    self._report(device, following[1])
             if configs and (remove := await async_initialize_triggers(self.hass, configs, fired, DOMAIN, f"CLM device {device}", self._log)):
                 removers.append(remove)
             if listened and entity:
@@ -331,34 +410,92 @@ class DeviceTriggers:
 
         def deliver():
             self.last[device] = record
+            self._store.async_delay_save(lambda: self.last, 5)
             self.hass.bus.async_fire(EVENT_FIRED, {"device_id": device})
 
         self.hass.loop.call_soon(deliver)
+
+    def _report(self, device: str, values: dict) -> None:
+        """What the device's own message says. CLM is told at once when that changes one of its settings; the rest goes
+        with the next firing or reading."""
+        before = self.reported.get(device, {})
+        self.reported[device] = {**before, **values}
+        moved = [setting.key for setting in settings(self.hass, PREFIX + device) if setting.key in values and values[setting.key] != before.get(setting.key)]
+        waiting = self.requested.get(device, {})
+        # A setting that moved is decided: by what was asked for, or by hand on the device.
+        met = [key for key, option in waiting.items() if key in moved or values.get(key) == option]
+        for key in met:
+            del waiting[key]
+        if moved or met:
+            self._changed(device)
+
+    def _chosen(self, device: str, new, old) -> None:
+        """A setting's select changed: told to CLM, and waited for when the select only shows what was asked for."""
+        setting = next((setting for setting in settings(self.hass, PREFIX + device) if new is not None and setting.entity == new.entity_id), None)
+        if setting is None or setting.chosen is None or old is None or old.state == new.state:
+            return
+        if setting.assumed:
+            # Coming back from unavailable shows the last choice again: nobody asked for it now.
+            if old.state not in setting.options:
+                return
+            self.request(device, setting.key, setting.chosen)
+        else:
+            self._changed(device)
+
+    def request(self, device: str, key: str, option: str) -> None:
+        """A setting was asked for; until the device reports it, CLM reads it as requested."""
+        if self.reported.get(device, {}).get(key) == option:
+            self.requested.get(device, {}).pop(key, None)
+        else:
+            self.requested.setdefault(device, {})[key] = option
+        self._changed(device)
+
+    def _changed(self, device: str) -> None:
+        self.hass.bus.async_fire(EVENT_FIRED, {"device_id": device, "fired": False})
+
+    def says(self, device: str) -> dict:
+        """What CLM reads of a device beside its entities: when it was last heard, where its messages say so, its
+        settings as they really are, and what each setting waits for."""
+        reported = self.reported.get(device, {})
+        values = {"last_seen": reported["last_seen"]} if reported.get("last_seen") else {}
+        for setting in settings(self.hass, PREFIX + device):
+            values[setting.key] = reported.get(setting.key) if setting.assumed else setting.chosen
+        waiting = {f"{key}_requested": option for key, option in self.requested.get(device, {}).items()}
+        return {**values, **waiting}
 
     def detach(self) -> None:
         for remove in self._attached.values():
             remove()
         self._attached.clear()
+        self.zigbee.close()
 
     @staticmethod
     def _log(level, message, **kwargs) -> None:
         _LOGGER.log(level, message, **kwargs)
 
 
-def snapshot(hass, reference_id: str, fired: dict | None) -> dict:
-    """A device as CLM reads it: its main entity's state and attributes (a light's on and brightness), and which trigger
-    fired last since starting and when. A device with no main entity has the time it last fired as its state."""
+def available(hass, reference_id: str) -> bool:
+    """Whether any of the device's entities can be reached; a device none of whose entities has a state yet counts."""
+    states = [state.state for entry in _entries(hass, reference_id) if (state := hass.states.get(entry.entity_id)) is not None]
+    return not states or any(state != "unavailable" for state in states)
+
+
+def snapshot(hass, reference_id: str, triggers: DeviceTriggers | None) -> dict:
+    """A device as CLM reads it: its main entity's state and attributes (a light's on and brightness), its readings and
+    settings, and which trigger fired last and when. A device with no main entity has the time it last fired as its
+    state, or "unavailable" when none of its entities can be reached."""
     from .entities import snapshot as entity_snapshot
     entity = main_entity(hass, reference_id)
     state = hass.states.get(entity) if entity else None
     main = entity_snapshot(state) if state else None
-    own, reported = (main["attributes"] if main else {}), readings(hass, reference_id)
+    fired = triggers.last.get(device_id(reference_id)) if triggers else None
+    own, reported = (main["attributes"] if main else {}), {**(triggers.says(device_id(reference_id)) if triggers else {}), **readings(hass, reference_id)}
     last = {"trigger": fired["key"], "label": fired["label"], "triggered": fired["at"]} if fired else {}
     attributes = {**reported, **own, **last}
     # CLM keeps at most 4 KB: the readings give way first, then the main entity's attributes.
     while len(json.dumps(attributes, default=str)) > 4000 and (reported or own):
         (reported or own).popitem()
         attributes = {**reported, **own, **last}
-    value = main["state"] if main else fired["at"] if fired else "unknown"
+    value = main["state"] if main else "unavailable" if not available(hass, reference_id) else fired["at"] if fired else "unknown"
     changed = max(filter(None, [main["changed"] if main else None, fired["at"] if fired else None]), default=datetime.now(UTC).isoformat())
     return {"id": reference_id, "state": value, "attributes": attributes, "changed": changed}

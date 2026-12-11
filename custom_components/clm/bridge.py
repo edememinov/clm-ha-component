@@ -97,7 +97,7 @@ async def forward_states(hass, entry):
             return
         # The main entity or a reading of a shared device: the device changed too (a light shared as its device, a cube's side).
         if runtime.devices is not None and (reference := runtime.devices.members.get(state.entity_id)):
-            snap = devices.snapshot(hass, reference, runtime.devices.last.get(devices.device_id(reference)))
+            snap = devices.snapshot(hass, reference, runtime.devices)
             for actor in list(runtime.grants):
                 if entities.watched(runtime, actor, reference) and len(waiting.setdefault(actor, {})) < 500:
                     waiting[actor][(reference, next(presses)) if separate(state, old) else reference] = snap
@@ -110,17 +110,18 @@ async def forward_states(hass, entry):
 
     @callback
     def device_fired(event):
-        # A shared device's trigger fired: sent like a press, every firing on its own.
+        # A shared device's trigger fired: sent like a press, every firing on its own. One of its settings changed:
+        # sent as it is now.
         reference = devices.PREFIX + str(event.data.get("device_id", ""))
         if runtime.closed or runtime.devices is None:
             return
         actors = [actor for actor in list(runtime.grants) if entities.watched(runtime, actor, reference)]
         if not actors:
             return
-        snap = devices.snapshot(hass, reference, runtime.devices.last.get(event.data.get("device_id")))
+        snap = devices.snapshot(hass, reference, runtime.devices)
         for actor in actors:
             if len(waiting.setdefault(actor, {})) < 500:
-                waiting[actor][(reference, next(presses))] = snap
+                waiting[actor][(reference, next(presses)) if event.data.get("fired", True) else reference] = snap
                 ready.set()
 
     unsubscribe = hass.bus.async_listen(EVENT_STATE_CHANGED, changed)

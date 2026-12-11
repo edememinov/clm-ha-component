@@ -177,7 +177,8 @@ async def async_setup_entry(hass, entry):
     links = {actor: token for actor, token in links.items() if isinstance(actor, str) and isinstance(token, str) and len(token) == 101} if isinstance(links, dict) else {}
     entry.runtime_data = Runtime(CompanionClient(async_get_clientsession(hass), entry.data["api_origin"]), store, links)
     from .devices import DeviceTriggers
-    entry.runtime_data.devices = DeviceTriggers(hass)
+    entry.runtime_data.devices = DeviceTriggers(hass, entry.runtime_data.wake.set)
+    await entry.runtime_data.devices.load()
     entry.async_on_unload(entry.runtime_data.devices.detach)
     from .entities import refresh
     refresh(entry)

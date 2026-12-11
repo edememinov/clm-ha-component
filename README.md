@@ -184,6 +184,12 @@ Zigbee2MQTT gives a remote an **Action** event entity (`event.<name>_action`), a
 
 From 0.9.0 a shared device offers every action its **Action** entity names (the event entity's event types, or the action sensor's options) at once, not only the ones it has already done: CLM listens to that entity for an action until Home Assistant lists it as a device trigger, under the same name, so nothing needs **Look for new triggers**. Every firing carries what the device reports beside it, by each entity's own name: the side a cube shows (`side`), the angle it was turned (`action_angle`), the sides it was flipped from and to, its battery. In CLM these are fields of the device in conditions ("Side equals 3") and, in a trigger that keeps what started the run, `advancedProperties.attributes` (`{{cube.advancedProperties.attributes.action_angle}}`). A reading changing on its own (the cube put down on another side) changes the device as CLM reads it too.
 
+From 0.10.0 this also works for a Zigbee2MQTT device without an **Action** entity, which is how Zigbee2MQTT sets devices up unless its experimental event entities or legacy action sensor are on: its actions are read from Zigbee2MQTT's own device list over Home Assistant's MQTT connection, so every one is offered at once. Nothing needs configuring, and a device of another integration is left as it was.
+
+### Device settings
+
+From 0.10.0 a shared device is offered with its settings (its `select` entities, such as a cube's operation mode) and CLM can choose one. Some devices take a setting later, when they next wake up, and Home Assistant shows only what was asked for. CLM is told what the device itself reports, and separately what it is still waiting for. The device's model goes with it too, so CLM can name its gestures and sides. The last action a device did is kept when Home Assistant restarts, and a device none of whose entities can be reached reads as unavailable.
+
 ## What is sent to CLM, and how often
 
 Entities shared with CLM change CLM workflows the moment they change, without polling:

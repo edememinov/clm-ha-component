@@ -45,7 +45,16 @@ devices.device_id = lambda reference: reference[len("device."):]
 devices.permitted = lambda hass, user, reference: reference in getattr(hass, "devices_allowed", ())
 devices.label = lambda hass, reference, fallback=None: getattr(hass, "device_names", {}).get(reference, fallback or "Device")
 devices.main_entity = lambda hass, reference: getattr(hass, "device_mains", {}).get(reference)
-devices.snapshot = lambda hass, reference, fired: {"id": reference, "state": fired["at"] if fired else "unknown", "attributes": {"trigger": fired["key"]} if fired else {}}
+devices.SERVICES = {"set_option": ("setting", "option")}
+devices.settings = lambda hass, reference: getattr(hass, "device_settings", {}).get(reference, [])
+
+
+def device_snapshot(hass, reference, triggers):
+    fired = triggers.last.get(devices.device_id(reference)) if triggers else None
+    return {"id": reference, "state": fired["at"] if fired else "unknown", "attributes": {"trigger": fired["key"]} if fired else {}}
+
+
+devices.snapshot = device_snapshot
 sys.modules[devices.__name__] = devices
 package.devices = devices
 with patch.dict(sys.modules, modules):
@@ -357,6 +366,27 @@ class EntityAccessTests(unittest.IsolatedAsyncioTestCase):
         self.hass.device_mains = {}
         with self.assertRaises(ValueError):
             await entities.control(self.hass, self.entry, delivery)
+
+    async def test_a_shared_devices_setting_is_chosen_on_the_select_that_holds_it(self):
+        """A device's operation mode: only a setting and option it has, as this account, then waited for."""
+        import time
+        device = "device." + "e" * 32
+        self.states["select.mode"] = state("select.mode", "a")
+        self.allowed.add("select.mode")
+        self.hass.device_settings = {device: [types.SimpleNamespace(key="operation_mode", entity="select.mode", options=["a", "b"], chosen="a", assumed=True)]}
+        self.runtime.devices = types.SimpleNamespace(request=Mock())
+        delivery = {"actor": "actor", "entity": device, "service": "set_option", "data": {"setting": "operation_mode", "option": "b"}, "expires": time.time() + 60}
+        with self.assertRaises(ValueError):  # Not shared.
+            await entities.control(self.hass, self.entry, delivery)
+        self.grant("g8", device)
+        for data in ({"setting": "other", "option": "b"}, {"setting": "operation_mode", "option": "c"}, {"setting": "operation_mode"},
+                     {"setting": "operation_mode", "option": "b", "entity_id": "select.other"}):
+            with self.assertRaises(ValueError):
+                await entities.control(self.hass, self.entry, {**delivery, "data": data})
+        self.runtime.devices.request.assert_not_called()
+        await entities.control(self.hass, self.entry, delivery)
+        self.assertEqual(("select", "select_option", {"entity_id": "select.mode", "option": "b"}), self.hass.services.async_call.await_args.args[:3])
+        self.runtime.devices.request.assert_called_once_with("e" * 32, "operation_mode", "b")
 
 
 if __name__ == "__main__":
